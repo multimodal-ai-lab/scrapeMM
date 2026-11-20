@@ -493,7 +493,7 @@ async def _retrieve(
                 if not skipped:  # The plan had archives only
                     return await _last_resort(url, key, session, dict(), output_format,
                                               max_video_size, start_time, archives)
-                errors = dict(scrapemm=TargetUnavailableError(
+                errors = dict(scrapemm=AccessBlockedError(
                     f"{reason} No enabled method fetches from elsewhere."))
                 return await _last_resort(url, key, session, errors, output_format,
                                           max_video_size, start_time, archives)
@@ -684,15 +684,20 @@ async def _retrieve(
     errors.update(direct_errors)
 
     if unreachable:
-        for m in skipped:
-            errors[m] = TargetUnavailableError(f"Skipped: {unreachable}")
         tried = [errors[m] for m in methods if m in errors]
-        if winner is None and tried and all(isinstance(e, (TimeoutError, asyncio.TimeoutError,
-                                                            aiohttp.ClientConnectorError))
-                                            for e in tried):
+        down = winner is None and tried and all(
+            isinstance(e, (TimeoutError, asyncio.TimeoutError, aiohttp.ClientConnectorError))
+            for e in tried)
+        if down:
             # Nobody got through from elsewhere either: the host is down. Its other
             # URLs need not try again.
             reachability.mark_dead(url, f"{unreachable} Remote services timed out on it too.")
+        for m in skipped:
+            # Not reachable from here says nothing about the page, unless no one got
+            # through from elsewhere either: a firewall that ignores this server is a
+            # block, not a missing page (the proxy then often gets it)
+            errors[m] = (TargetUnavailableError if down else AccessBlockedError)(
+                f"Skipped: {unreachable}")
 
     if winner is not None:
         return await _success(url, key, *winner, errors, output_format, start_time)
