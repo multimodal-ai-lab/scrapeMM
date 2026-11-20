@@ -187,6 +187,20 @@
   "category": "Telegram"
  },
  {
+  "url": "https://t.me/truhakosicechat/806643",
+  "expected": {
+   "image": 1
+  },
+  "category": "Telegram"
+ },
+ {
+  "url": "https://t.me/s/OpenUkraine?before=101672",
+  "expected": {
+   "image": 1
+  },
+  "category": "Telegram"
+ },
+ {
   "url": "https://t.me/tglobaleye/6289",
   "expected": {
    "video": 1

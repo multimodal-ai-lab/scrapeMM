@@ -1,4 +1,5 @@
 import asyncio
+import re
 import logging
 from pathlib import Path
 from typing import Optional
@@ -61,6 +62,11 @@ def configured_firecrawl_urls() -> list[str]:
 
 NO_BOT_DOMAINS_FILE_PATH = Path(__file__).parent / "no_bot_domains.txt"
 NO_BOT_DOMAINS = read_urls_from_file(NO_BOT_DOMAINS_FILE_PATH)
+
+# The longest Firecrawl may take on a page (a long PDF), and how its error says what a
+# document needs: "... increase the timeout parameter ... to at least 95450ms"
+MAX_TIMEOUT = 180_000
+_NEEDED_TIMEOUT = re.compile(r"at least (\d+)\s*ms")
 
 NO_AD_BLOCKING_DOMAINS = {
     "snopes.com"
@@ -180,6 +186,7 @@ class Firecrawl:
                                                                        "height": screenshot.HEIGHT}))
 
         document = None
+        timeout = 30_000
         for attempt in range(max_attempts):
             # Each attempt goes to the next instance, so a busy one is retried elsewhere
             client, instance_url = self._pick_client()
@@ -190,7 +197,7 @@ class Firecrawl:
                     only_main_content=False,
                     remove_base64_images=False,
                     exclude_tags=["script", "style", "noscript", "footer", "aside"],
-                    timeout=30_000,
+                    timeout=timeout,
                     wait_for=1_000,
                     store_in_cache=False,
                     block_ads=not domain in NO_AD_BLOCKING_DOMAINS,
@@ -204,6 +211,13 @@ class Firecrawl:
                 )
                 break
             except Exception as e:
+                # A long PDF: Firecrawl says how long it needs ("at least 95450ms")
+                needed = _NEEDED_TIMEOUT.search(str(e))
+                if needed and attempt < max_attempts - 1 and timeout < MAX_TIMEOUT:
+                    timeout = min(int(int(needed.group(1)) * 1.5), MAX_TIMEOUT)
+                    logger.info(f"Firecrawl needs more time for {url}; retrying with "
+                                f"{timeout / 1000:.0f} s.")
+                    continue
                 # Ensure this instance is still running
                 state = await get_firecrawl_state(instance_url)
                 if state == "unavailable":

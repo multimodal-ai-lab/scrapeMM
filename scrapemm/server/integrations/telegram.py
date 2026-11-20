@@ -1,22 +1,28 @@
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 import sqlite3
+
+from bs4 import BeautifulSoup, Tag
 
 from ezmm import MultimodalSequence, Image, Item, Video
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
 from telethon.tl.types import Channel, User, MessageMediaPhoto, MessageMediaDocument, Photo
 
-from scrapemm.common.exceptions import TargetUnavailableError, RateLimitError
+from scrapemm.common.exceptions import TargetUnavailableError, RateLimitError, RetrievalFailed
 from scrapemm.common.scraping_response import ScrapedContent, utc_iso
+from scrapemm.server.download.common import HEADERS
 from scrapemm.server.download.images import decode_image
 from scrapemm.server.download.util import report_omitted
 from scrapemm.server.download.videos import is_too_small_video
 from scrapemm.server.secrets import get_secret
 from scrapemm.server.integrations.base import RetrievalIntegration
 from scrapemm.server.paths import TELEGRAM_SESSION_PATH
+from scrapemm.server.util import to_scraped_content
+from scrapemm.server.workers import run_light
 
 logger = logging.getLogger("scrapeMM")
 
@@ -81,36 +87,37 @@ class Telegram(RetrievalIntegration):
                          exc_info=True)
 
     async def _get(self, url: str, **kwargs) -> ScrapedContent:
-        """Retrieves content from a Telegram post URL."""
-        # Parse the URL to get channel/group name and post ID
+        """Retrieves content from a Telegram post URL, or a channel's public web preview."""
         parsed = urlparse(url)
         path_parts = parsed.path.strip("/").split("/")
         if path_parts[0] == "s":  # The web preview: t.me/s/channel_name[/post_id]
             path_parts = path_parts[1:]
+        channel_name = path_parts[0]
 
         if len(path_parts) < 2 or not path_parts[1].isdigit():
-            # A channel page, not a post: the other methods render it
-            raise NotImplementedError(f"Only Telegram posts are supported, got: {url}")
+            # A channel page (t.me/s/channel?before=N): its public preview lists its posts
+            query = f"?{parsed.query}" if parsed.query else ""
+            return await self._from_web(f"https://t.me/s/{channel_name}{query}", url, **kwargs)
 
-        channel_name = path_parts[0]
         post_id = int(path_parts[1])
+        try:
+            channel = await self.client.get_entity(channel_name)
+            # The bot reads only channels' posts: a group's (also a public one's) are
+            # members-only for bots, so these come back empty
+            message = (await self.client.get_messages(channel, ids=post_id)
+                       if isinstance(channel, Channel) and not channel.megagroup else None)
+        except FloodWaitError as e:
+            raise RateLimitError(f"Telegram rate limit reached. Please wait {e.seconds} seconds.") from e
+        except ValueError:  # No such username, or one the bot may not resolve
+            message = None
+        if not message:
+            # What a browser shows: the post's embed widget, which also says if it is gone
+            return await self._from_web(
+                f"https://t.me/{channel_name}/{post_id}?embed=1&mode=tme", url, **kwargs)
 
         try:
-            # Get the message
-            channel = await self.client.get_entity(channel_name)
-            if not channel:
-                raise TargetUnavailableError(f"The channel {channel_name} is not available on Telegram.")
-
-            assert isinstance(channel, Channel), f"Can only retrieve posts from Telegram channels, but got {type(channel).__name__}."
-
-            message = await self.client.get_messages(channel, ids=post_id)
-            if not message:
-                raise TargetUnavailableError(f"The post {post_id} in channel {channel_name} is not available on Telegram.")
-
-            # Handle media
             max_video_size = kwargs.get("max_video_size")
             media = await self._get_media_from_message(channel, message, max_video_size=max_video_size)
-
         except FloodWaitError as e:
             raise RateLimitError(f"Telegram rate limit reached. Please wait {e.seconds} seconds.") from e
 
@@ -197,3 +204,69 @@ Forwards: {message.forwards}{reactions_text}
                 media.append(item)
 
         return media
+
+    async def _from_web(self, web_url: str, url: str, **kwargs) -> ScrapedContent:
+        """The posts as Telegram's public web preview shows them: a post's embed widget
+        or a channel's preview page (t.me/s/...). Needs no account, and shows public
+        groups' posts too, which the bot cannot read."""
+        session = kwargs["session"]
+        async with session.get(web_url, headers=HEADERS, allow_redirects=True) as response:
+            if response.status == 404:
+                raise TargetUnavailableError(f"{url} does not exist on Telegram.")
+            if response.status != 200:
+                raise RetrievalFailed(f"Telegram's web preview answered HTTP {response.status} "
+                                      f"for {web_url}.")
+            html = await response.text()
+        posts = await run_light(_widget_posts, html)
+        if not posts:
+            soup = BeautifulSoup(html, "html.parser")
+            error = soup.select_one(".tgme_widget_message_error")
+            if error is not None:  # "Post not found"
+                raise TargetUnavailableError(f"{url} is not available on Telegram: "
+                                             f"{error.get_text(strip=True)}.")
+            raise TargetUnavailableError(f"{url} shows no public posts on Telegram: the channel "
+                                         f"is private, does not exist, or has no web preview.")
+
+        parts = []
+        for header, body, _ in posts:
+            content = await to_scraped_content(body, session=session, url=web_url,
+                                               output_format="multimodal")
+            parts += [header, content.multimodal or "", "\n\n"]
+        multimodal = MultimodalSequence(parts)
+        # A post's date; a channel page's posts have one each
+        date = posts[0][2] if len(posts) == 1 else None
+        return ScrapedContent(multimodal=multimodal, markdown=str(multimodal),
+                              published_at=utc_iso(date) if date else None)
+
+
+def _widget_posts(html: str) -> list[tuple[str, str, Optional[datetime]]]:
+    """The posts of a Telegram web widget page: per post, a header (author, date, views,
+    the channel it was forwarded from), the HTML of its media and text, and its date."""
+    soup = BeautifulSoup(html, "html.parser")
+    posts = []
+    for message in soup.select(".tgme_widget_message[data-post]"):
+        if "service_message" in message.get("class", []):
+            continue  # "Channel created", "Message pinned", ...: no post
+        author = (_text(message, ".tgme_widget_message_author_name")
+                  or _text(message, ".tgme_widget_message_owner_name") or "Unknown")
+        time_tag = message.select_one(".tgme_widget_message_date time[datetime]")
+        date = datetime.fromisoformat(time_tag["datetime"]) if time_tag else None
+        lines = [f"**Telegram Post** (https://t.me/{message['data-post']})", f"Author: {author}"]
+        if date:
+            lines.append(f"Posted: {date.strftime('%Y-%m-%d %H:%M UTC')}")
+        if views := _text(message, ".tgme_widget_message_views"):
+            lines.append(f"Views: {views}")
+        if forwarded := _text(message, ".tgme_widget_message_forwarded_from_name"):
+            lines.append(f"Forwarded from: {forwarded}")
+        parts = message.select(".tgme_widget_message_photo_wrap, "
+                               "video.tgme_widget_message_video, .tgme_widget_message_text")
+        # Without the parts nested in another (a quoted text's div sits in the text's)
+        ids = {id(e) for e in parts}
+        body = "".join(str(e) for e in parts if not any(id(p) in ids for p in e.parents))
+        posts.append(("\n".join(lines) + "\n\n", body, date))
+    return posts
+
+
+def _text(element: Tag, selector: str) -> str:
+    found = element.select_one(selector)
+    return found.get_text(" ", strip=True) if found else ""

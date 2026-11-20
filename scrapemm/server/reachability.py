@@ -20,10 +20,13 @@ Verdict = Literal["ok", "unreachable", "dead"]
 # ok: nothing speaks against the host.
 # unreachable: resolves, but refuses or ignores TCP connections from this server.
 #   Methods running here cannot load it; remote services (other IPs) still may.
+#   Also: resolves in public DNS, but not with this network's resolver (blocked here).
 # dead: does not resolve (NXDOMAIN), or remote services could not reach it either.
 
 CONNECT_TIMEOUT = 10  # Healthy hosts connect in well under a second
 TTL = 300  # Long enough to cover a batch, short enough for a host that comes back
+# Asked when this network's resolver knows no host: is it gone, or just blocked here?
+PUBLIC_DNS = "https://dns.google/resolve"
 
 _verdicts: dict[tuple[str, int], tuple[Verdict, str, float]] = {}
 _probes: dict[tuple[str, int], asyncio.Task] = {}
@@ -94,6 +97,14 @@ async def _probe(host: str, port: int) -> tuple[Verdict, str]:
             addresses = list(dict.fromkeys(info[4][0] for info in infos))
         except socket.gaierror as e:
             if e.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None)):
+                if await _publicly_resolves(host):
+                    # This network's resolver withholds it (rt.com, blocked under EU
+                    # sanctions): a proxy or a remote service still gets there
+                    reason = (f"The host {host} does not resolve on this server's network "
+                              f"(DNS: {e.strerror}), though public DNS knows it: it is "
+                              f"blocked here.")
+                    logger.info(f"🔌 {reason}")
+                    return "unreachable", reason
                 logger.info(f"🔌 {host} does not resolve (DNS: {e.strerror}).")
                 return "dead", f"The host {host} does not exist (DNS lookup failed: {e.strerror})."
             return "ok", ""  # A resolver hiccup, not a verdict on the host
@@ -117,3 +128,17 @@ async def _probe(host: str, port: int) -> tuple[Verdict, str]:
     reason = f"The host {host} does not accept connections on port {port} ({'; '.join(errors)})."
     logger.info(f"🔌 {reason}")
     return "unreachable", reason
+
+
+async def _publicly_resolves(host: str) -> bool:
+    """Whether public DNS (Google's, over HTTPS) has an address for the host. False when
+    it cannot be asked: the local verdict stands then."""
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get(PUBLIC_DNS, params=dict(name=host, type="A")) as response:
+                answer = await response.json(content_type=None)
+        return answer.get("Status") == 0 and any(a.get("type") in (1, 28)  # A, AAAA
+                                                 for a in answer.get("Answer", []))
+    except Exception:
+        return False
