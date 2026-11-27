@@ -645,6 +645,7 @@ def _become_human_tab(page: Page) -> None:
     if not getattr(context, "_scrapemm_keeps_human_tab", False):
         context._scrapemm_keeps_human_tab = True
         context.on("page", _on_new_tab)
+    _run_soon(_dismiss_file_dialogs())  # The human's clicks have to get through
     _run_soon(_bring_to_front(page))
 
 
@@ -976,13 +977,69 @@ async def _close_stray_tabs(browser: Browser) -> int:
 
 async def _watch_stray_tabs() -> None:
     """While the server runs: every `STRAY_TAB_CHECK_INTERVAL`, closes the tabs that no
-    retrieval owns (see `_close_stray_tabs()`)."""
+    retrieval owns (see `_close_stray_tabs()`) and the browser's file dialogs (see
+    `_dismiss_file_dialogs()`)."""
     while True:
         await asyncio.sleep(STRAY_TAB_CHECK_INTERVAL)
+        await _dismiss_file_dialogs()
         browser = HeadedBrowser._browser
         if browser is not None and not browser.stopped:
             with suppress(Exception):
                 await _close_stray_tabs(browser)
+
+
+# The X window roles of the browser's native file dialogs
+_FILE_DIALOG_ROLES = {"GtkFileChooserDialog"}
+
+
+def _dismiss_file_dialogs_now() -> int:
+    """Cancels the browser's native file dialogs on the display, as their close button
+    would (WM_DELETE_WINDOW). Returns how many there were."""
+    if not os.environ.get("DISPLAY"):
+        return 0
+    try:
+        from Xlib import X, display, protocol
+    except ImportError:
+        return 0
+    screen = display.Display()
+    try:
+        role = screen.intern_atom("WM_WINDOW_ROLE")
+        protocols = screen.intern_atom("WM_PROTOCOLS")
+        delete = screen.intern_atom("WM_DELETE_WINDOW")
+        dismissed = 0
+        for window in screen.screen().root.query_tree().children:
+            value = getattr(window.get_full_property(role, X.AnyPropertyType), "value", b"")
+            if isinstance(value, bytes):
+                value = value.decode(errors="replace")
+            if value not in _FILE_DIALOG_ROLES:
+                continue
+            window.send_event(protocol.event.ClientMessage(
+                window=window, client_type=protocols,
+                data=(32, [delete, X.CurrentTime, 0, 0, 0])), event_mask=X.NoEventMask)
+            dismissed += 1
+        screen.flush()
+        return dismissed
+    finally:
+        screen.close()
+
+
+async def _dismiss_file_dialogs() -> int:
+    """Cancels the file dialogs the browser opened. Chromium asks where to save a
+    download whose name the file system cannot hold (a PDF named after its 300-byte
+    title), and its dialog is modal: the whole window, every tab in it, ignores the
+    mouse until the dialog is answered. Nobody answers it -- the dialog is not even
+    seen, as the window is raised over it -- so the CAPTCHA panel, which shows that
+    window, reacted to no click at all. Cancelling costs that one download,
+    which the retrieval gets another way (see `_document_bytes()`)."""
+    try:
+        dismissed = await asyncio.to_thread(_dismiss_file_dialogs_now)
+    except Exception:
+        logger.debug("Could not look for the browser's file dialogs.", exc_info=True)
+        return 0
+    if dismissed:
+        logger.info(f"Cancelled {dismissed} file dialog(s) of the browser (they block "
+                    f"every click into its window).")
+    return dismissed
 
 
 async def _tab_answers(session: aiohttp.ClientSession, ws_url: Optional[str]) -> bool:

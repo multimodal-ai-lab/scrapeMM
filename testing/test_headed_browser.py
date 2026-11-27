@@ -524,3 +524,44 @@ async def test_browser_is_restarted_when_every_new_driver_dies():
             await integration._new_page(MagicMock())
 
     assert reported == [None, None, 7]
+
+
+@pytest.mark.asyncio
+async def test_file_dialogs_are_cancelled():
+    """A file dialog of the browser blocks every click into its window: it is sent the
+    close request, other windows are left alone. Needs an X display (the container's)."""
+    import os
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("No X display")
+    pytest.importorskip("Xlib")
+    from Xlib import X, Xatom, display
+    from scrapemm.server.integrations import headed_browser as hb
+
+    screen = display.Display()
+    root = screen.screen().root
+    windows = {}
+    for role in ("GtkFileChooserDialog", "browser"):
+        window = root.create_window(0, 0, 10, 10, 0, screen.screen().root_depth,
+                                    event_mask=X.StructureNotifyMask)
+        window.change_property(screen.intern_atom("WM_WINDOW_ROLE"), Xatom.STRING, 8,
+                               role.encode())
+        window.map()
+        windows[role] = window
+    screen.sync()
+    try:
+        assert await hb._dismiss_file_dialogs() == 1
+        delete = screen.intern_atom("WM_DELETE_WINDOW")
+        asked = set()
+        for _ in range(20):
+            while screen.pending_events():
+                event = screen.next_event()
+                if event.type == X.ClientMessage and event.data[1][0] == delete:
+                    asked.add(event.window.id)
+            if asked:
+                break
+            await asyncio.sleep(0.05)
+        assert asked == {windows["GtkFileChooserDialog"].id}
+    finally:
+        for window in windows.values():
+            window.destroy()
+        screen.close()
