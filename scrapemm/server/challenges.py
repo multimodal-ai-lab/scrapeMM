@@ -29,6 +29,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field, asdict
 from typing import Optional
+from urllib.parse import urlparse
 
 from scrapemm.common.paths import APP_NAME
 from .config import get_setting
@@ -437,7 +438,18 @@ async def _await_human(challenge: Challenge, timeout: float,
     try:
         with suppress(Exception):
             await page.add_init_script(_COUNT_INPUT_JS)
-        await page.goto(url, timeout=60_000, wait_until="domcontentloaded")
+        try:
+            await page.goto(url, timeout=60_000, wait_until="domcontentloaded")
+        except Exception as e:
+            if "download is starting" not in str(e).lower():
+                raise
+            # The URL serves a file (a PDF), which leaves nothing on the page to see or
+            # solve: the human is shown the site's start page, where a check that still
+            # gates the site shows up -- or none, and the challenge counts as passed
+            parsed = urlparse(url)
+            home = f"{parsed.scheme}://{parsed.netloc}/"
+            logger.info(f"{url} downloads a file; showing {home} to solve the check on.")
+            await page.goto(home, timeout=60_000, wait_until="domcontentloaded")
         with suppress(Exception):
             await page.wait_for_load_state("load", timeout=10_000)
         while True:
